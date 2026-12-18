@@ -1,10 +1,11 @@
 use crate::types::*;
 use base64::{engine::general_purpose::STANDARD_NO_PAD as base64engine, Engine};
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8};
+use quick_xml::encoding::Decoder;
 use quick_xml::events::attributes::{Attribute, Attributes};
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::name::QName;
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::str;
@@ -35,13 +36,9 @@ fn get_attr_raw<'a>(name: &[u8], attrs: &'a mut Attributes) -> Option<Attribute<
         a.key.local_name().as_ref().eq(name))
 }
 
-fn get_attr_string(
-    name: &str,
-    attrs: &mut Attributes,
-    xml: &quick_xml::Reader<&[u8]>,
-) -> Option<String> {
+fn get_attr_string(name: &str, attrs: &mut Attributes, decoder: Decoder) -> Option<String> {
     match get_attr_raw(name.as_bytes(), attrs) {
-        Some(a) => match a.decode_and_unescape_value(xml) {
+        Some(a) => match a.decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder) {
             Ok(x) => Some(x.to_string()),
             _ => None,
         },
@@ -52,7 +49,11 @@ fn get_attr_string(
 fn format_xml_error<T: std::fmt::Debug>(error: T, reader: &Reader<&[u8]>) -> String {
     let end_pos = reader.buffer_position();
     let buf: &[u8] = reader.get_ref();
-    let end_pos = if end_pos >= buf.len() { 0 } else { end_pos };
+    let end_pos = if (end_pos as usize) >= buf.len() {
+        0
+    } else {
+        end_pos as usize
+    };
     let mut line = 1;
     let mut column = 0;
     for c in buf[0..end_pos].iter() {
@@ -64,6 +65,49 @@ fn format_xml_error<T: std::fmt::Debug>(error: T, reader: &Reader<&[u8]>) -> Str
         }
     }
     format!("Error at position {line},{column}: {error:?}")
+}
+
+fn read_text_event(
+    reader: &mut Reader<&[u8]>,
+    pending: &mut Option<Result<Event<'static>, quick_xml::Error>>,
+) -> Result<Event<'static>, quick_xml::Error> {
+    loop {
+        let event = match pending.take() {
+            Some(event) => event?,
+            None => reader.read_event()?.into_owned(),
+        };
+        let mut text = String::new();
+        match event {
+            Event::Text(e) => text.push_str(&String::from_utf8_lossy(&e)),
+            Event::GeneralRef(e) => {
+                text.push('&');
+                text.push_str(&String::from_utf8_lossy(&e));
+                text.push(';');
+            }
+            other => return Ok(other),
+        }
+        loop {
+            match reader.read_event().map(Event::into_owned) {
+                Ok(Event::Text(e)) => text.push_str(&String::from_utf8_lossy(&e)),
+                Ok(Event::GeneralRef(e)) => {
+                    text.push('&');
+                    text.push_str(&String::from_utf8_lossy(&e));
+                    text.push(';');
+                }
+                other => {
+                    *pending = Some(other);
+                    break;
+                }
+            }
+        }
+        let text = text.trim();
+        if !text.is_empty() {
+            let decoded = quick_xml::escape::unescape(text)
+                .unwrap_or(Cow::Borrowed(text))
+                .into_owned();
+            return Ok(Event::Text(BytesText::from_escaped(decoded)));
+        }
+    }
 }
 
 impl BookFormat for Fb2BookFormat {
@@ -89,7 +133,7 @@ impl BookFormat for Fb2BookFormat {
             warning.push("malformed characters replaced".to_string());
         }
         let mut xml = quick_xml::Reader::from_str(xml_str.as_ref());
-        xml.config_mut().trim_text(true);
+        let mut pending = None;
         let mut mode = XMode::Start;
         let mut tag: Vec<u8> = vec![];
         let mut id: Option<String> = None;
@@ -111,7 +155,7 @@ impl BookFormat for Fb2BookFormat {
         let mut annotation = Vec::<String>::new();
         let mut body = Vec::<String>::new();
         loop {
-            match xml.read_event() {
+            match read_text_event(&mut xml, &mut pending) {
                 //continue processing non-valid XML
                 Err(e) => warning.push(format!(
                     "Error at position {}: {:?}",
@@ -213,7 +257,7 @@ impl BookFormat for Fb2BookFormat {
                                 b"date" => {
                                     tag = e.local_name().as_ref().into();
                                     if let Some(a) =
-                                        get_attr_string("value", &mut e.attributes(), &xml)
+                                        get_attr_string("value", &mut e.attributes(), xml.decoder())
                                     {
                                         date.push(a);
                                     }
@@ -226,12 +270,18 @@ impl BookFormat for Fb2BookFormat {
                                 for i in e.attributes().filter_map(|x| x.ok()) {
                                     match i.key.as_ref() {
                                         b"name" => {
-                                            if let Ok(name) = i.decode_and_unescape_value(&xml) {
+                                            if let Ok(name) = i.decoded_and_normalized_value(
+                                                XmlVersion::Implicit1_0,
+                                                xml.decoder(),
+                                            ) {
                                                 sequence.push(name.to_string());
                                             }
                                         }
                                         b"number" => {
-                                            if let Ok(number) = i.decode_and_unescape_value(&xml) {
+                                            if let Ok(number) = i.decoded_and_normalized_value(
+                                                XmlVersion::Implicit1_0,
+                                                xml.decoder(),
+                                            ) {
                                                 seqnum.push(
                                                     number.parse::<i64>().unwrap_or_default(),
                                                 );
@@ -242,7 +292,8 @@ impl BookFormat for Fb2BookFormat {
                                 }
                             }
                             b"image" => {
-                                if let Some(v) = get_attr_string("href", &mut e.attributes(), &xml)
+                                if let Some(v) =
+                                    get_attr_string("href", &mut e.attributes(), xml.decoder())
                                 {
                                     // "#link" -> "link"
                                     coverpage_href = v.trim_start_matches('#').to_string();
@@ -252,29 +303,29 @@ impl BookFormat for Fb2BookFormat {
                         },
                         Event::Text(e) => match tag.as_slice() {
                             b"book-title" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     title.push(v.to_string());
                                 }
                             }
                             b"lang" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     //suppose 2-letter language code ISO 639-1
                                     let v = v.chars().take(2).collect::<String>().to_lowercase();
                                     lang.push(v);
                                 }
                             }
                             b"genre" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     genre.push(v.to_string());
                                 }
                             }
                             b"date" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     date.push(v.to_string());
                                 }
                             }
                             b"keywords" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     for i in v.split(',') {
                                         keyword.push(i.trim().to_lowercase());
                                     }
@@ -294,7 +345,7 @@ impl BookFormat for Fb2BookFormat {
                                 b"author" => mode = XMode::Author(ParentNode::SrcTitleInfo),
                                 b"date" => {
                                     if let Some(a) =
-                                        get_attr_string("value", &mut e.attributes(), &xml)
+                                        get_attr_string("value", &mut e.attributes(), xml.decoder())
                                     {
                                         date.push(a);
                                     }
@@ -305,17 +356,17 @@ impl BookFormat for Fb2BookFormat {
                         Event::Text(e) => match tag.as_slice() {
                             //single field for translation / source
                             b"book-title" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     title.push(v.to_string());
                                 }
                             }
                             b"lang" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     lang.push(v.to_string());
                                 }
                             }
                             b"date" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     date.push(v.to_string());
                                 }
                             }
@@ -330,16 +381,16 @@ impl BookFormat for Fb2BookFormat {
                         Event::Start(e) => tag = e.local_name().as_ref().into(),
                         Event::Text(e) => match tag.as_slice() {
                             b"first-name" => {
-                                person.first_name = e.unescape().map(|s| s.to_string()).ok()
+                                person.first_name = e.decode().map(|s| s.to_string()).ok()
                             }
                             b"middle-name" => {
-                                person.middle_name = e.unescape().map(|s| s.to_string()).ok()
+                                person.middle_name = e.decode().map(|s| s.to_string()).ok()
                             }
                             b"last-name" => {
-                                person.last_name = e.unescape().map(|s| s.to_string()).ok()
+                                person.last_name = e.decode().map(|s| s.to_string()).ok()
                             }
                             b"nickname" => {
-                                person.nick_name = e.unescape().map(|s| s.to_string()).ok()
+                                person.nick_name = e.decode().map(|s| s.to_string()).ok()
                             }
                             _ => (),
                         },
@@ -363,16 +414,16 @@ impl BookFormat for Fb2BookFormat {
                         Event::Start(e) => tag = e.local_name().as_ref().into(),
                         Event::Text(e) => match tag.as_slice() {
                             b"first-name" => {
-                                person.first_name = e.unescape().map(|s| s.to_string()).ok()
+                                person.first_name = e.decode().map(|s| s.to_string()).ok()
                             }
                             b"middle-name" => {
-                                person.middle_name = e.unescape().map(|s| s.to_string()).ok()
+                                person.middle_name = e.decode().map(|s| s.to_string()).ok()
                             }
                             b"last-name" => {
-                                person.last_name = e.unescape().map(|s| s.to_string()).ok()
+                                person.last_name = e.decode().map(|s| s.to_string()).ok()
                             }
                             b"nickname" => {
-                                person.nick_name = e.unescape().map(|s| s.to_string()).ok()
+                                person.nick_name = e.decode().map(|s| s.to_string()).ok()
                             }
                             _ => (),
                         },
@@ -389,7 +440,7 @@ impl BookFormat for Fb2BookFormat {
                             match tag.as_slice() {
                                 b"date" => {
                                     if let Some(a) =
-                                        get_attr_string("value", &mut e.attributes(), &xml)
+                                        get_attr_string("value", &mut e.attributes(), xml.decoder())
                                     {
                                         date.push(a);
                                     }
@@ -399,12 +450,12 @@ impl BookFormat for Fb2BookFormat {
                         }
                         Event::Text(e) => match tag.as_slice() {
                             b"id" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     id = Some(v.to_string());
                                 }
                             }
                             b"date" => {
-                                if let Ok(v) = e.unescape() {
+                                if let Ok(v) = e.decode() {
                                     date.push(v.to_string());
                                 }
                             }
@@ -417,7 +468,7 @@ impl BookFormat for Fb2BookFormat {
                     },
                     XMode::Annotation(ref parent) => match event {
                         Event::Text(e) => {
-                            if let Ok(u) = e.unescape() {
+                            if let Ok(u) = e.decode() {
                                 annotation.push(u.to_string());
                             }
                         }
@@ -431,7 +482,7 @@ impl BookFormat for Fb2BookFormat {
                     },
                     XMode::Body(_) => match event {
                         Event::Text(e) => {
-                            if let Ok(u) = e.unescape() {
+                            if let Ok(u) = e.decode() {
                                 body.push(u.to_string());
                             }
                         }
@@ -548,7 +599,7 @@ impl BookFormat for Fb2BookFormat {
                                 XMode::Body(ParentNode::Start)
                             }
                             b"description" => {
-                                description_start = xml.buffer_position();
+                                description_start = xml.buffer_position() as usize;
                                 mode
                             }
                             b"title-info" => XMode::TitleInfo,
@@ -655,7 +706,7 @@ impl BookFormat for Fb2BookFormat {
                     in_book_title = false;
                     match mode {
                         XMode::Start if tag.as_ref() == b"description" => {
-                            description_end = xml.buffer_position();
+                            description_end = xml.buffer_position() as usize;
                             mode
                         }
                         XMode::Binary(_, _) => XMode::Start,
@@ -696,7 +747,7 @@ impl BookFormat for Fb2BookFormat {
                 }
                 Ok(Event::Text(e)) => match mode {
                     XMode::TitleInfo if in_book_title => {
-                        title = e.unescape().unwrap().into_owned();
+                        title.push_str(&e.decode().unwrap());
                         mode
                     }
                     XMode::Binary(id, ct) => {
@@ -706,6 +757,20 @@ impl BookFormat for Fb2BookFormat {
                     }
                     XMode::Annotation(_) | XMode::Body(_) => {
                         res.push(Event::Text(e.to_owned()));
+                        mode
+                    }
+                    _ => mode,
+                },
+                Ok(Event::GeneralRef(e)) => match mode {
+                    XMode::TitleInfo if in_book_title => {
+                        let raw = format!("&{};", String::from_utf8_lossy(&e));
+                        if let Ok(value) = quick_xml::escape::unescape(&raw) {
+                            title.push_str(&value);
+                        }
+                        mode
+                    }
+                    XMode::Annotation(_) | XMode::Body(_) => {
+                        res.push(Event::GeneralRef(e.into_owned()));
                         mode
                     }
                     _ => mode,
@@ -739,12 +804,17 @@ impl BookFormat for Fb2BookFormat {
                             .with_attributes(vec![Attribute::from(("class", "value"))]),
                     ));
                     for a in e.attributes().flatten() {
-                        let v = a.decode_and_unescape_value(&xml).unwrap_or_default();
+                        let v = a
+                            .decoded_and_normalized_value(XmlVersion::Implicit1_0, xml.decoder())
+                            .unwrap_or_default();
                         let txt = format!("{}={} ", String::from_utf8_lossy(a.key.as_ref()), v,);
                         res.push(Event::Text(BytesText::from_escaped(Cow::Owned(txt))));
                     }
                 }
                 Ok(Event::Text(text)) => res.push(Event::Text(text.to_owned())),
+                Ok(Event::GeneralRef(reference)) => {
+                    res.push(Event::GeneralRef(reference.into_owned()))
+                }
                 Ok(Event::End(_)) => {
                     res.push(Event::End(BytesEnd::new("span")));
                     res.push(Event::End(BytesEnd::new("div")));
@@ -782,7 +852,7 @@ impl BookFormat for Fb2BookFormat {
                 Event::End(_) => {
                     writer.write_event(event).unwrap();
                 }
-                Event::Text(_) => {
+                Event::Text(_) | Event::GeneralRef(_) => {
                     writer.write_event(event).unwrap();
                 }
                 _ => (),
@@ -844,4 +914,22 @@ fn detect_xml_encoding(head: &[u8]) -> &'static Encoding {
         }
     }
     enc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_xml_entities_in_book_metadata_and_body() {
+        let xml = br#"<FictionBook><description><title-info><book-title>Tom &amp; Jerry</book-title><lang>en</lang><author><first-name>Jane &amp; John</first-name></author><annotation><p>One &lt; two</p></annotation></title-info></description><body><section><p>A &amp; B &#x21;</p></section></body></FictionBook>"#;
+        let book = Fb2BookFormat.parse(xml, true, true, false).unwrap();
+        assert_eq!(book.title, ["Tom & Jerry"]);
+        assert_eq!(book.author[0].first_name.as_deref(), Some("Jane & John"));
+        assert_eq!(book.annotation.as_deref(), Some("One < two"));
+        assert_eq!(book.body.as_deref(), Some("A & B !"));
+        let (title, html) = Fb2BookFormat.render_to_html(xml).unwrap();
+        assert_eq!(title, "Tom & Jerry");
+        assert!(html.contains("A &amp; B &#x21;"));
+    }
 }

@@ -1,16 +1,17 @@
 use atom_syndication::{
+    extension::{Extension, ExtensionMap},
     Category, ContentBuilder, Entry, EntryBuilder, FeedBuilder, LinkBuilder, Person,
 };
 use log::{debug, info};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rouille::{Request, Response};
 use std::collections::{BTreeMap, HashMap};
-use std::io::prelude::*;
 use std::path::Path;
 use std::str;
 use std::str::FromStr;
 
 use crate::cmd::*;
+use crate::fts::BookMeta;
 use crate::sort::LocalString;
 use crate::tr;
 
@@ -101,19 +102,19 @@ pub fn run_server(args: &ServerArgs, app: Application) -> ProcessResult {
                     "sequence" => "sequence",
                     _ => "default"
                 };
-                opds_search_books(req, &query, order, page, &genre_map.translation, &fts)
+                opds_search_books(req, &query, order, page, &genre_map.translation, &fts, app.index_settings.stemmer != "off")
             },
             (GET) (/opds/author) => { opds_facet(req, "author", None, "Авторы", None, &fts) },
             (GET) (/opds/author/{prefix: String}) => { opds_facet(req, "author", Some(&prefix), "Авторы", None, &fts) },
             (GET) (/opds/author/{prefix: String}/{name: String}/{page: usize}) => {
                 let query = format!("facet:/author/{prefix}/{name}");
-                opds_search_books(req, &query, "title", page, &genre_map.translation, &fts)
+                opds_search_books(req, &query, "title", page, &genre_map.translation, &fts, app.index_settings.stemmer != "off")
             },
             (GET) (/opds/genre) => { opds_facet(req, "genre", None, "Жанры", Some(&genre_map.translation), &fts) },
             (GET) (/opds/genre/{prefix: String}) => { opds_facet(req, "genre", Some(&prefix), "Жанры", Some(&genre_map.translation), &fts) },
             (GET) (/opds/genre/{cat: String}/{code: String}/{page: usize}) => {
                 let query = format!("facet:/genre/{cat}/{code}");
-                opds_search_books(req, &query, "title", page, &genre_map.translation, &fts)
+                opds_search_books(req, &query, "title", page, &genre_map.translation, &fts, app.index_settings.stemmer != "off")
             },
             _ =>  Response::empty_404() ,
         )
@@ -281,14 +282,14 @@ fn handler_opensearch_xml(req: &Request) -> Response {
     <OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
       <ShortName>Porcula</ShortName>
       <Description>Library search</Description>
-      <Url type="text/html" template="{}/porcula/home.html?query={{searchTerms}}"/>  
+      <Url type="application/atom+xml;profile=opds-catalog;kind=acquisition" template="{}/porcula/opds/search/title/{{searchTerms}}/0"/>
       <Language>ru-RU</Language>
       <OutputEncoding>UTF-8</OutputEncoding>
       <InputEncoding>UTF-8</InputEncoding>
     </OpenSearchDescription>"#,
         root_url(req)
     );
-    Response::from_data("application/xml", content)
+    Response::from_data("application/opensearchdescription+xml", content)
 }
 
 pub fn read_zipped_file(books_path: &Path, zipfile: &str, filename: &str) -> Vec<u8> {
@@ -302,14 +303,22 @@ pub fn read_zipped_file(books_path: &Path, zipfile: &str, filename: &str) -> Vec
     content
 }
 
-fn atom_mime_type() -> Option<String> {
-    Some("application/atom+xml".to_string())
-}
-fn atom_cat_mime_type() -> Option<String> {
-    Some("application/atom+xml;profile=opds-catalog".to_string())
-}
 fn atom_nav_mime_type() -> Option<String> {
     Some("application/atom+xml;profile=opds-catalog;kind=navigation".to_string())
+}
+#[derive(Clone, Copy)]
+enum OpdsFeedKind {
+    Navigation,
+    Acquisition,
+}
+
+impl OpdsFeedKind {
+    fn mime_type(self) -> &'static str {
+        match self {
+            Self::Navigation => "application/atom+xml;profile=opds-catalog;kind=navigation",
+            Self::Acquisition => "application/atom+xml;profile=opds-catalog;kind=acquisition",
+        }
+    }
 }
 
 fn opds_response(
@@ -317,18 +326,19 @@ fn opds_response(
     root: &str,
     path: &str,
     entries: Vec<Entry>,
+    kind: OpdsFeedKind,
     prev_url: Option<String>,
     next_url: Option<String>,
 ) -> Response {
-    let abs_url = format!("{root}/porcula{path}",);
+    let abs_url = format!("{root}{path}");
     let mut ns = BTreeMap::<String, String>::new();
-    ns.insert("dcterms".into(), "http://purl.org/dc/terms".into());
+    ns.insert("dc".into(), "http://purl.org/dc/terms/".into());
 
     let mut links = vec![
         LinkBuilder::default()
             .href(&abs_url)
             .rel("self".to_string())
-            .mime_type(atom_nav_mime_type())
+            .mime_type(Some(kind.mime_type().to_string()))
             .build(),
         LinkBuilder::default()
             .href("/porcula/opds".to_string())
@@ -336,9 +346,9 @@ fn opds_response(
             .mime_type(atom_nav_mime_type())
             .build(),
         LinkBuilder::default()
-            .href("/porcula/opds/search/{searchTerms}".to_string())
+            .href("/porcula/opensearch".to_string())
             .rel("search".to_string())
-            .mime_type(atom_mime_type())
+            .mime_type(Some("application/opensearchdescription+xml".to_string()))
             .build(),
     ];
     if let Some(url) = prev_url {
@@ -349,7 +359,7 @@ fn opds_response(
                 .title(Some(
                     tr!["Previous Page", "Предыдущая страница"].to_string(),
                 ))
-                .mime_type(atom_cat_mime_type())
+                .mime_type(Some(kind.mime_type().to_string()))
                 .build(),
         );
     }
@@ -359,11 +369,11 @@ fn opds_response(
                 .href(url)
                 .rel("next".to_string())
                 .title(Some(tr!["Next Page", "Следующая страница"].to_string()))
-                .mime_type(atom_cat_mime_type())
+                .mime_type(Some(kind.mime_type().to_string()))
                 .build(),
         );
     }
-    let f = FeedBuilder::default()
+    let mut f = FeedBuilder::default()
         .title(title)
         .subtitle(Some("Porcula library OPDS catalog".into()))
         .id(abs_url)
@@ -373,7 +383,11 @@ fn opds_response(
         .links(links)
         .entries(entries)
         .build();
-    Response::from_data("application/xml", f.to_string())
+    f.set_authors(vec![Person {
+        name: "Porcula".into(),
+        ..Default::default()
+    }]);
+    Response::from_data(kind.mime_type(), f.to_string())
 }
 
 fn opds_root(req: &Request, fts: &BookReader) -> Response {
@@ -431,7 +445,15 @@ fn opds_root(req: &Request, fts: &BookReader) -> Response {
             .build(),
     );
 
-    opds_response("Porcula", &root_url, &req_path, e, None, None)
+    opds_response(
+        "Porcula",
+        &root_url,
+        &req_path,
+        e,
+        OpdsFeedKind::Navigation,
+        None,
+        None,
+    )
 }
 
 fn opds_search_where(req: &Request, query: &str) -> Response {
@@ -454,7 +476,7 @@ fn opds_search_where(req: &Request, query: &str) -> Response {
     e.push(
         EntryBuilder::default()
             .updated(chrono::Utc::now())
-            .id("st:1".to_string())
+            .id(format!("st:title:{}", urlenc(query)))
             .title(tr!["Search by title", "Поиск по наименованию"])
             .links(links)
             .build(),
@@ -476,7 +498,7 @@ fn opds_search_where(req: &Request, query: &str) -> Response {
     e.push(
         EntryBuilder::default()
             .updated(chrono::Utc::now())
-            .id("st:2".to_string())
+            .id(format!("st:author:{}", urlenc(query)))
             .title(tr!["Search by author", "Поиск по автору"])
             .links(links)
             .build(),
@@ -498,7 +520,7 @@ fn opds_search_where(req: &Request, query: &str) -> Response {
     e.push(
         EntryBuilder::default()
             .updated(chrono::Utc::now())
-            .id("st:3".to_string())
+            .id(format!("st:body:{}", urlenc(query)))
             .title(tr!["Search in book text", "Поиск по тексту книги"])
             .links(links)
             .build(),
@@ -520,7 +542,7 @@ fn opds_search_where(req: &Request, query: &str) -> Response {
     e.push(
         EntryBuilder::default()
             .updated(chrono::Utc::now())
-            .id("st:3".to_string())
+            .id(format!("st:sequence:{}", urlenc(query)))
             .title(tr!["Search in series", "Поиск по серии книг"])
             .links(links)
             .build(),
@@ -531,6 +553,7 @@ fn opds_search_where(req: &Request, query: &str) -> Response {
         &root_url,
         &req_path,
         e,
+        OpdsFeedKind::Navigation,
         None,
         None,
     )
@@ -605,7 +628,15 @@ fn opds_facet(
                         .build(),
                 );
             }
-            opds_response(title, &root_url, &req_path, e, None, None)
+            opds_response(
+                title,
+                &root_url,
+                &req_path,
+                e,
+                OpdsFeedKind::Navigation,
+                None,
+                None,
+            )
         }
         Err(e) => Response::text(e.to_string()).with_status_code(500),
     }
@@ -618,10 +649,10 @@ fn opds_search_books(
     page: usize,
     translation: &HashMap<String, String>,
     fts: &BookReader,
+    stemming: bool,
 ) -> Response {
     let (root_url, req_path) = split_request_url(req);
     let orderby = crate::fts::OrderBy::from_str(orderby).unwrap_or_default();
-    let stemming = true; //TODO: url parameter
     let disjunction = false; //TODO: url parameter
     let limit = OPDS_PAGE_ENTRIES;
     let offset = page * OPDS_PAGE_ENTRIES;
@@ -645,81 +676,346 @@ fn opds_search_books(
             };
             let mut e = Vec::new();
             for i in data {
-                let rel_url = format!(
-                    "/porcula/book/{}/{}",
-                    urlenc(&i.zipfile),
-                    urlenc(&i.filename)
-                );
-                let cover_url = format!(
-                    "/porcula/book/{}/{}/cover",
-                    urlenc(&i.zipfile),
-                    urlenc(&i.filename)
-                );
-                let abs_url = format!("{}{}", &root_url, &rel_url);
-                let links = vec![
-                    LinkBuilder::default()
-                        .href(&abs_url)
-                        .rel("alternate".to_string())
-                        .build(),
-                    LinkBuilder::default()
-                        .href(&rel_url)
-                        .rel("http://opds-spec.org/acquisition/open-access".to_string())
-                        .mime_type(Some("application/fb2+xml".to_string()))
-                        .build(),
-                    LinkBuilder::default()
-                        .href(&cover_url)
-                        .rel("http://opds-spec.org/image".to_string())
-                        .mime_type(Some("image/jpeg".to_string()))
-                        .build(),
-                ];
-                let mut b = EntryBuilder::default()
-                    .id(format!("b:{}/{}", i.zipfile, i.filename))
-                    .title(i.title)
-                    .links(links)
-                    .build();
-                if let Some(x) = i.annotation {
-                    b.set_content(Some(ContentBuilder::default().value(Some(x)).build()));
-                }
-                if let Some(sequence) = i.sequence {
-                    let text = format!(
-                        "{}: {} {}",
-                        tr!["Sequence", "Серия"],
-                        sequence,
-                        i.seqnum.unwrap_or(0)
-                    );
-                    b.set_summary(Some(text.into()));
-                }
-                b.set_authors(
-                    i.author
-                        .iter()
-                        .map(|a| Person {
-                            name: a.to_owned(),
-                            email: None,
-                            uri: None,
-                        })
-                        .collect::<Vec<Person>>(),
-                );
-                b.set_categories(
-                    i.genre
-                        .iter()
-                        .map(|c| Category {
-                            term: c.to_owned(),
-                            scheme: None,
-                            label: translation.get(c).map(|x| x.to_owned()),
-                        })
-                        .collect::<Vec<Category>>(),
-                );
-                e.push(b);
+                e.push(opds_book_entry(i, &root_url, translation));
             }
             opds_response(
                 tr!["Porcula - books", "Porcula - книги"],
                 &root_url,
                 &req_path,
                 e,
+                OpdsFeedKind::Acquisition,
                 prev_url,
                 next_url,
             )
         }
         Err(e) => Response::text(e.to_string()).with_status_code(500),
+    }
+}
+fn opds_book_entry(book: BookMeta, root_url: &str, translation: &HashMap<String, String>) -> Entry {
+    let rel_url = format!(
+        "/porcula/book/{}/{}",
+        urlenc(&book.zipfile),
+        urlenc(&book.filename)
+    );
+    let cover_url = format!(
+        "/porcula/book/{}/{}/cover",
+        urlenc(&book.zipfile),
+        urlenc(&book.filename)
+    );
+    let abs_url = format!("{root_url}{rel_url}");
+    let links = vec![
+        LinkBuilder::default()
+            .href(&abs_url)
+            .rel("alternate".to_string())
+            .build(),
+        LinkBuilder::default()
+            .href(&rel_url)
+            .rel("http://opds-spec.org/acquisition/open-access".to_string())
+            .mime_type(Some("application/fb2".to_string()))
+            .build(),
+        LinkBuilder::default()
+            .href(&cover_url)
+            .rel("http://opds-spec.org/image".to_string())
+            .mime_type(Some("image/jpeg".to_string()))
+            .build(),
+    ];
+    let mut entry = EntryBuilder::default()
+        .id(format!(
+            "b:{}/{}",
+            urlenc(&book.zipfile),
+            urlenc(&book.filename)
+        ))
+        .title(book.title)
+        .updated(chrono::Utc::now())
+        .links(links)
+        .build();
+    if let Some(annotation) = book.annotation {
+        entry.set_content(Some(
+            ContentBuilder::default().value(Some(annotation)).build(),
+        ));
+    }
+    if let Some(sequence) = book.sequence {
+        let text = format!(
+            "{}: {} {}",
+            tr!["Sequence", "Серия"],
+            sequence,
+            book.seqnum.unwrap_or(0)
+        );
+        entry.set_summary(Some(text.into()));
+    }
+    entry.set_authors(
+        book.author
+            .iter()
+            .map(|author| Person {
+                name: author.to_owned(),
+                email: None,
+                uri: None,
+                ..Default::default()
+            })
+            .collect::<Vec<Person>>(),
+    );
+    entry.set_contributors(
+        book.translator
+            .iter()
+            .map(|translator| Person {
+                name: translator.to_owned(),
+                ..Default::default()
+            })
+            .collect::<Vec<Person>>(),
+    );
+    entry.set_categories(
+        book.genre
+            .iter()
+            .chain(book.keyword.iter())
+            .map(|genre| Category {
+                term: genre.to_owned(),
+                scheme: None,
+                label: translation.get(genre).map(|x| x.to_owned()),
+            })
+            .collect::<Vec<Category>>(),
+    );
+    let mut dc_elements = BTreeMap::new();
+    if !book.lang.is_empty() {
+        dc_elements.insert(
+            "language".into(),
+            vec![Extension {
+                name: "dc:language".into(),
+                value: Some(book.lang),
+                ..Default::default()
+            }],
+        );
+    }
+    if let Some(date) = book.date {
+        dc_elements.insert(
+            "issued".into(),
+            vec![Extension {
+                name: "dc:issued".into(),
+                value: Some(date),
+                ..Default::default()
+            }],
+        );
+    }
+    if !dc_elements.is_empty() {
+        let extensions: ExtensionMap = [("dc".into(), dc_elements)].into();
+        entry.set_extensions(extensions);
+    }
+    entry
+}
+
+#[cfg(test)]
+mod opds_tests {
+    use super::*;
+    use crate::types::BookFormat;
+    use atom_syndication::Feed;
+    use std::io::Read;
+
+    fn response_body(response: Response) -> (String, Vec<(String, String)>) {
+        let headers = response
+            .headers
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let (mut reader, _) = response.data.into_reader_and_size();
+        let mut body = String::new();
+        reader.read_to_string(&mut body).unwrap();
+        (body, headers)
+    }
+
+    fn parse_feed(response: Response, kind: OpdsFeedKind) -> Feed {
+        let (body, headers) = response_body(response);
+        let content_type = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.as_str());
+        assert_eq!(content_type, Some(kind.mime_type()));
+
+        let feed = Feed::read_from(body.as_bytes()).unwrap();
+        assert!(!feed.id().is_empty());
+        assert!(!feed.title().as_str().is_empty());
+        assert!(!feed.updated().to_string().starts_with("1970-01-01"));
+        assert!(!feed.authors().is_empty());
+
+        let self_links = feed
+            .links()
+            .iter()
+            .filter(|link| link.rel() == "self")
+            .collect::<Vec<_>>();
+        assert_eq!(self_links.len(), 1);
+        assert_eq!(self_links[0].href(), feed.id());
+        assert_eq!(self_links[0].mime_type(), Some(kind.mime_type()));
+
+        let start = feed
+            .links()
+            .iter()
+            .find(|link| link.rel() == "start")
+            .unwrap();
+        assert_eq!(start.mime_type(), atom_nav_mime_type().as_deref());
+
+        let search = feed
+            .links()
+            .iter()
+            .find(|link| link.rel() == "search")
+            .unwrap();
+        assert_eq!(
+            search.mime_type(),
+            Some("application/opensearchdescription+xml")
+        );
+        assert_eq!(search.href(), "/porcula/opensearch");
+
+        let mut ids = std::collections::HashSet::new();
+        for entry in feed.entries() {
+            assert!(!entry.id().is_empty());
+            assert!(!entry.id().chars().any(char::is_whitespace));
+            assert!(ids.insert(entry.id()));
+            assert!(!entry.title().as_str().is_empty());
+            assert!(!entry.updated().to_string().starts_with("1970-01-01"));
+            if matches!(kind, OpdsFeedKind::Acquisition) {
+                assert!(entry.links().iter().any(|link| {
+                    link.rel().starts_with("http://opds-spec.org/acquisition")
+                        && link.mime_type().is_some_and(|mime| !mime.is_empty())
+                }));
+            }
+        }
+        feed
+    }
+
+    #[test]
+    fn navigation_feed_and_search_discovery_follow_opds_12() {
+        let req = Request::fake_http(
+            "GET",
+            "/opds/search/query",
+            vec![("Host".into(), "catalog.example".into())],
+            vec![],
+        );
+        let feed = parse_feed(
+            opds_search_where(&req, "some terms"),
+            OpdsFeedKind::Navigation,
+        );
+        assert_eq!(
+            feed.id(),
+            "http://catalog.example/porcula/opds/search/query"
+        );
+        assert_eq!(feed.entries().len(), 4);
+        for entry in feed.entries() {
+            assert!(entry.links().iter().any(|link| {
+                link.rel() == "subsection" && link.mime_type() == atom_nav_mime_type().as_deref()
+            }));
+        }
+
+        let (description, headers) = response_body(handler_opensearch_xml(&req));
+        assert!(headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && value == "application/opensearchdescription+xml"
+        }));
+        assert!(description
+            .contains(r#"type="application/atom+xml;profile=opds-catalog;kind=acquisition""#));
+        assert!(description.contains("/porcula/opds/search/title/{searchTerms}/0"));
+    }
+
+    #[test]
+    fn acquisition_feed_has_acquisition_media_types_and_complete_atom_entries() {
+        let book = BookMeta {
+            zipfile: "library archive.zip".into(),
+            filename: "folder/book #1.fb2".into(),
+            length: 42,
+            title: "Test book".into(),
+            lang: "en".into(),
+            date: Some("1925".into()),
+            genre: vec![],
+            keyword: vec!["fantasy".into()],
+            author: vec!["Example Author".into()],
+            translator: vec!["Example Translator".into()],
+            sequence: None,
+            seqnum: None,
+            annotation: None,
+        };
+        let entry = opds_book_entry(book, "https://catalog.example", &HashMap::new());
+        let feed = parse_feed(
+            opds_response(
+                "Books",
+                "https://catalog.example",
+                "/porcula/opds/search/title/test/1",
+                vec![entry],
+                OpdsFeedKind::Acquisition,
+                Some("/porcula/opds/search/title/test/0".into()),
+                Some("/porcula/opds/search/title/test/2".into()),
+            ),
+            OpdsFeedKind::Acquisition,
+        );
+
+        let entry = &feed.entries()[0];
+        assert_eq!(entry.contributors().len(), 1);
+        let dc_elements = entry.extensions().get("dc").unwrap();
+        assert_eq!(dc_elements["language"][0].value(), Some("en"));
+        assert_eq!(dc_elements["issued"][0].value(), Some("1925"));
+        assert!(entry
+            .categories()
+            .iter()
+            .any(|category| category.term() == "fantasy"));
+        let acquisition = entry
+            .links()
+            .iter()
+            .find(|link| link.rel() == "http://opds-spec.org/acquisition/open-access")
+            .unwrap();
+        assert_eq!(acquisition.mime_type(), Some("application/fb2"));
+        assert!(entry.id().contains("%20"));
+        assert!(entry.id().contains("%23"));
+
+        for rel in ["prev", "next"] {
+            let link = feed.links().iter().find(|link| link.rel() == rel).unwrap();
+            assert_eq!(
+                link.mime_type(),
+                Some(OpdsFeedKind::Acquisition.mime_type())
+            );
+        }
+    }
+
+    #[test]
+    fn acquisition_search_works_without_a_stemmer() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("porcula-opds-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let genres = crate::genre_map::GenreMap::default();
+        let book = crate::fb2_parser::Fb2BookFormat
+            .parse(
+                b"<FictionBook><description><title-info><book-title>Example Book</book-title><lang>en</lang></title-info></description><body><p>Text</p></body></FictionBook>",
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+        let mut writer = crate::fts::BookWriter::new(&path, "off", Some(1), 32_000_000).unwrap();
+        writer
+            .add_book("books.zip", "book.fb2", book, &genres, true, true)
+            .unwrap();
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        let reader = BookReader::new(&path, "en").unwrap();
+        let req = Request::fake_http(
+            "GET",
+            "/opds/search/title/Example/0",
+            vec![("Host".into(), "catalog.example".into())],
+            vec![],
+        );
+        let feed = parse_feed(
+            opds_search_books(
+                &req,
+                "title:Example",
+                "default",
+                0,
+                &genres.translation,
+                &reader,
+                false,
+            ),
+            OpdsFeedKind::Acquisition,
+        );
+        assert_eq!(feed.entries().len(), 1);
+        assert_eq!(feed.entries()[0].title().as_str(), "Example Book");
+        drop(reader);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

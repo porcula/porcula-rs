@@ -12,8 +12,8 @@ use tantivy::query::{
     AllQuery, BooleanQuery, FuzzyTermQuery, Occur, Query, QueryParser, RegexQuery, TermQuery,
 };
 use tantivy::schema::{
-    Document, Facet, Field, IndexRecordOption, OwnedValue, Schema, SchemaBuilder, TantivyDocument,
-    Term, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, STRING,
+    Document, Facet, Field, IndexRecordOption, Schema, SchemaBuilder, TantivyDocument, Term,
+    TextFieldIndexing, TextOptions, Value, FAST, INDEXED, STORED, STRING,
 };
 use tantivy::tokenizer;
 use tantivy::{DocAddress, Order};
@@ -466,55 +466,32 @@ impl BookWriter {
 }
 
 fn first_string(doc: &TantivyDocument, field: Field) -> Option<String> {
-    match doc.get_first(field) {
-        Some(OwnedValue::Str(s)) => Some(s.to_string()),
-        _ => None,
-    }
+    doc.get_first(field)
+        .and_then(|v| v.as_str().map(|s| s.to_owned()))
 }
 
 fn first_str(doc: &TantivyDocument, field: Field) -> Option<&str> {
-    match doc.get_first(field) {
-        Some(OwnedValue::Str(s)) => Some(s),
-        _ => None,
-    }
+    doc.get_first(field).and_then(|v| v.as_str())
 }
 
 fn joined_values(doc: &TantivyDocument, field: Field) -> String {
-    let v: Vec<&str> = doc
-        .get_all(field)
-        .filter_map(|x| {
-            if let OwnedValue::Str(v) = x {
-                Some(v.as_ref())
-            } else {
-                None
-            }
-        })
-        .collect();
+    let v: Vec<&str> = doc.get_all(field).filter_map(|v| v.as_str()).collect();
     v.join(", ")
 }
 
 fn vec_string(doc: &TantivyDocument, field: Field) -> Vec<String> {
     doc.get_all(field)
-        .filter_map(|x| {
-            if let OwnedValue::Str(v) = x {
-                Some(v.clone())
-            } else {
-                None
-            }
-        })
+        .filter_map(|v| v.as_str())
+        .map(|s| s.to_owned())
         .collect()
 }
 
 fn first_i64_value(doc: &TantivyDocument, field: Field) -> i64 {
-    doc.get_first(field)
-        .map(|x| if let OwnedValue::I64(i) = x { *i } else { 0 })
-        .unwrap_or(0)
+    doc.get_first(field).and_then(|v| v.as_i64()).unwrap_or(0)
 }
 
 fn first_u64_value(doc: &TantivyDocument, field: Field) -> u64 {
-    doc.get_first(field)
-        .map(|x| if let OwnedValue::U64(i) = x { *i } else { 0 })
-        .unwrap_or(0)
+    doc.get_first(field).and_then(|v| v.as_u64()).unwrap_or(0)
 }
 
 fn parse_fuzzy_pattern(pat: &str) -> (String, u8) {
@@ -677,7 +654,8 @@ impl BookReader {
         match orderby {
             OrderBy::Default => {
                 //order by score
-                let top_docs = searcher.search(query, &TopDocs::with_limit(limit + offset))?;
+                let top_docs = searcher
+                    .search(query, &TopDocs::with_limit(limit + offset).order_by_score())?;
                 for (_score, doc_address) in top_docs.iter().skip(offset) {
                     let retrieved_doc = searcher.doc(*doc_address)?;
                     docs.push(retrieved_doc);
@@ -686,7 +664,7 @@ impl BookReader {
             OrderBy::Random => {
                 //dummy sort: get top-N relevant docs, sort by random number and fetch [0..limit)
                 //offset is not applicable
-                let collector = TopDocs::with_limit(MAX_MATCHES_BEFORE_ORDERING);
+                let collector = TopDocs::with_limit(MAX_MATCHES_BEFORE_ORDERING).order_by_score();
                 let mut some_docs: Vec<TantivyDocument> = searcher
                     .search(query, &collector)?
                     .iter()
@@ -711,11 +689,12 @@ impl BookReader {
                 };
                 let collector =
                     TopDocs::with_limit(limit + offset).order_by_fast_field(sort_field, Order::Asc);
-                let sorted_docs: Vec<(u64, DocAddress)> = searcher.search(query, &collector)?;
+                let sorted_docs: Vec<(Option<u64>, DocAddress)> =
+                    searcher.search(query, &collector)?;
                 docs = sorted_docs
                     .iter()
                     .skip(offset)
-                    .map(|(_score, doc_address): &(u64, DocAddress)| searcher.doc(*doc_address))
+                    .map(|(_score, doc_address)| searcher.doc(*doc_address))
                     .filter_map(|x| x.ok())
                     .collect();
                 match orderby {
@@ -785,7 +764,10 @@ impl BookReader {
             let mut filename = "".to_string();
             let mut genre = Vec::new();
             for i in doc.get_all(self.fields.facet) {
-                if let OwnedValue::Facet(f) = i {
+                if let Some(f) = i
+                    .as_facet()
+                    .and_then(|f| Facet::from_encoded(f.as_bytes().to_vec()).ok())
+                {
                     let mut path = f.to_path().into_iter();
                     let p0 = path.next();
                     let p1 = path.next();

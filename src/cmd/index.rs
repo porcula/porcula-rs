@@ -351,7 +351,13 @@ pub fn run_index(args: &IndexArgs, app: Application) -> ProcessResult {
                         stats.unpacked_size += file.size() as usize;
                         let filename: String = match decode_filename(file.name_raw()) {
                             Some(s) => s,
-                            None => file.name().into(),
+                            None => {
+                                file.name()
+                                    .map(|name| name.into_owned())
+                                    .unwrap_or_else(|_| {
+                                        String::from_utf8_lossy(file.name_raw()).into_owned()
+                                    })
+                            }
                         };
                         debug!("[{}%] {}/{}", zip_progress_pct, &zipfile, &filename);
                         let mut process_book = true;
